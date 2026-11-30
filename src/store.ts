@@ -1,5 +1,5 @@
 import pg from "pg";
-import type { Ticket, TicketListFilters, TicketListResult } from "./domain.js";
+import type { Ticket, TicketListFilters, TicketListResult } from "./domain.ts";
 
 export interface TicketStore {
   create(ticket: Ticket, contentHash: string): Promise<void>;

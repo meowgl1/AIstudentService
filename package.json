@@ -7,8 +7,8 @@
   "scripts": {
     "mock-api": "prism mock docs/api/openapi.yaml -p 4010",
     "lint-api": "redocly lint docs/api/openapi.yaml",
-    "server": "tsx backend/src/server.ts",
-    "server:smoke": "tsx backend/src/server.smoke.ts",
+    "server": "tsx src/server.ts",
+    "server:smoke": "tsx src/server.smoke.ts",
     "db:migrate": "node backend/scripts/migrate.mjs"
   },
   "devDependencies": {

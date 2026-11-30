@@ -1,220 +1,337 @@
-// Minimal backend to wire the frontend to a real HTTP server while the real
-// pipeline (screening/routing/RAG/LLM, Leng's DB tables) isn't built yet.
-// In-memory only - restarting the process clears all tickets.
+// Production backend: ticket state machine (domain.ts), Postgres/in-memory
+// persistence (store.ts), request validation (validation.ts), wired to the
+// real RAG retriever (agent/src/retriever.ts) for drafting.
 //
-// ponytail: no AI and no DB here. Team assignment auto-drafts a placeholder
-// reply instead of calling agent/src/retriever.ts, just enough to exercise
-// every state transition in docs/api/openapi.yaml. Swap this stub for the
-// real pipeline once screening/routing/drafting exist.
+// ponytail: screening and routing are still stubbed (every new ticket skips
+// straight to NEEDS_ASSIGNMENT for a staff member to assign by hand) - see
+// agent/README.md for what's wired up vs. not. Team assignment calls the
+// real retriever for the draft instead of a placeholder.
 //
-// Usage: node --import tsx src/server.ts
-import { randomUUID } from "node:crypto";
+// Usage: node --env-file=.env --import tsx src/server.ts
+// Needs DATABASE_URL and VOYAGE_API_KEY in the environment (already set on
+// the Render service; locally run with `tsx --env-file=.env src/server.ts`).
+import { createHash, randomUUID } from "node:crypto";
+import { pathToFileURL } from "node:url";
 import express from "express";
 import type { Request, Response } from "express";
+import pg from "pg";
+import { ZodError } from "zod";
+import { retrieve } from "../agent/src/retriever.ts";
+import { transitionTicket, type Ticket } from "./domain.ts";
+import { createTicketStoreFromEnv, type TicketStore } from "./store.ts";
+import {
+  approveSchema,
+  assignTeamSchema,
+  createTicketSchema,
+  editDraftSchema,
+  listTicketsQuerySchema,
+  manualReplySchema,
+  rejectSchema,
+  ticketIdSchema,
+} from "./validation.ts";
 
-const STATUSES = [
-  "RECEIVED", "SCREENING", "DISCARDED", "ROUTING", "DRAFTING",
-  "PENDING_REVIEW", "NEEDS_ASSIGNMENT", "ESCALATED", "PUBLISHED"
-] as const;
-type TicketStatus = typeof STATUSES[number];
+const DUPLICATE_WINDOW_MS = 10 * 60 * 1000;
+const RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000;
+const RATE_LIMIT_MAX = Number(process.env.TICKET_RATE_LIMIT ?? "5");
 
-const TEAMS = ["ACADEMIC", "IT", "ADMIN", "FINANCE", "STUDENT_SERVICES"] as const;
-type SupportTeam = typeof TEAMS[number];
-
-interface Source { title: string; sectionId: string; excerpt: string; sourceUrl?: string }
-interface Draft { content: string; sources: Source[]; draftedAt: string }
-interface PublishedReply extends Draft { publishedAt: string; publishedBy: string | null }
-
-interface Ticket {
-  ticketId: string;
-  status: TicketStatus;
-  studentName: string;
-  studentEmail: string;
-  subject: string;
-  body: string;
-  team: SupportTeam | null;
-  screening: { isSpam: boolean; isSensitive: boolean; isPromptInjectionAttempt: boolean; needsHumanReview: boolean; reason: string | null } | null;
-  draft: Draft | null;
-  reply: PublishedReply | null;
-  reviewNote: string | null;
-  createdAt: string;
-  updatedAt: string;
-}
-
-const tickets = new Map<string, Ticket>();
+// Separate from the ticket store's own pool - this one only backs the RAG
+// retriever's query against faq_embeddings.
+const ragDb = new pg.Pool({ connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false } });
 
 function ok(res: Response, data: unknown, status = 200, meta?: unknown) {
   res.status(status).json({ success: true, data, error: null, ...(meta ? { meta } : {}) });
 }
+
 function fail(res: Response, status: number, error: string) {
   res.status(status).json({ success: false, data: null, error });
 }
 
-function isNonEmptyString(v: unknown, maxLength: number): v is string {
-  return typeof v === "string" && v.trim().length > 0 && v.length <= maxLength;
+function contentHash(studentEmail: string, subject: string, body: string) {
+  const normalise = (value: string) => value.trim().toLowerCase().replace(/\s+/g, " ");
+  return createHash("sha256")
+    .update(`${normalise(studentEmail)}\n${normalise(subject)}\n${normalise(body)}`)
+    .digest("hex");
 }
 
-const app = express();
-app.use(express.json());
-app.use((req, res, next) => {
-  res.header("Access-Control-Allow-Origin", "*");
-  res.header("Access-Control-Allow-Methods", "GET,POST,PATCH,OPTIONS");
-  res.header("Access-Control-Allow-Headers", "Content-Type");
-  if (req.method === "OPTIONS") return res.sendStatus(204);
-  next();
-});
-// Serves frontend/ directly so one Render web service hosts both the API and
-// the static pages - same origin, no CORS to configure for the real deploy.
-app.use(express.static("frontend"));
-
-// POST /tickets
-app.post("/tickets", (req: Request, res: Response) => {
-  const { studentName, studentEmail, subject, body } = req.body ?? {};
-  if (!isNonEmptyString(studentName, 120) || !isNonEmptyString(subject, 200) || !isNonEmptyString(body, 4000)) {
-    return fail(res, 422, "Please check the form fields.");
+async function loadTicket(store: TicketStore, req: Request, res: Response) {
+  const parsedId = ticketIdSchema.safeParse(req.params.ticketId);
+  if (!parsedId.success) {
+    fail(res, 404, "Ticket not found.");
+    return null;
   }
-  if (typeof studentEmail !== "string" || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(studentEmail)) {
-    return fail(res, 422, "Please check the form fields.");
-  }
-
-  const now = new Date().toISOString();
-  const ticket: Ticket = {
-    ticketId: randomUUID(),
-    status: "NEEDS_ASSIGNMENT", // ponytail: real pipeline would run SCREENING/ROUTING first
-    studentName, studentEmail, subject, body,
-    team: null, screening: null, draft: null, reply: null, reviewNote: null,
-    createdAt: now, updatedAt: now
-  };
-  tickets.set(ticket.ticketId, ticket);
-  ok(res, { ticketId: ticket.ticketId, status: ticket.status }, 202);
-});
-
-// GET /tickets
-app.get("/tickets", (req: Request, res: Response) => {
-  const { status, team } = req.query;
-  if (status && !STATUSES.includes(status as TicketStatus)) return fail(res, 422, "Invalid status.");
-  if (team && !TEAMS.includes(team as SupportTeam)) return fail(res, 422, "Invalid team.");
-
-  const page = Math.max(1, Number(req.query.page) || 1);
-  const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 20));
-
-  let list = [...tickets.values()];
-  if (status) list = list.filter(t => t.status === status);
-  if (team) list = list.filter(t => t.team === team);
-  list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-
-  const total = list.length;
-  const page_ = list.slice((page - 1) * limit, page * limit).map(t => ({
-    ticketId: t.ticketId, subject: t.subject, status: t.status, team: t.team,
-    createdAt: t.createdAt, updatedAt: t.updatedAt
-  }));
-  ok(res, page_, 200, { total, page, limit });
-});
-
-function getOr404(req: Request, res: Response): Ticket | undefined {
-  const ticket = tickets.get(req.params.ticketId as string);
+  const ticket = await store.get(parsedId.data);
   if (!ticket) fail(res, 404, "Ticket not found.");
   return ticket;
 }
 
-// GET /tickets/{id}/status
-app.get("/tickets/:ticketId/status", (req, res) => {
-  const ticket = getOr404(req, res);
-  if (!ticket) return;
-  ok(res, {
-    ticketId: ticket.ticketId,
-    status: ticket.status,
-    reply: ticket.status === "PUBLISHED" ? ticket.reply : null
+async function saveTransition(
+  store: TicketStore,
+  ticket: Ticket,
+  next: Ticket["status"],
+  eventType: string,
+  details: Record<string, unknown> = {},
+) {
+  const updated = transitionTicket(ticket, next);
+  await store.update(updated);
+  await store.logEvent(updated.ticketId, eventType, { from: ticket.status, to: next, ...details });
+  return updated;
+}
+
+// Temporary bridge until Santiago's screening/routing pipeline is merged.
+// It preserves the agreed state order and hands the ticket to staff assignment.
+async function runPreAgentStub(ticketId: string, store: TicketStore) {
+  let ticket = await store.get(ticketId);
+  if (!ticket || ticket.status !== "RECEIVED") return;
+  ticket = await saveTransition(store, ticket, "SCREENING", "status_changed", { mode: "stub" });
+  ticket = await saveTransition(store, ticket, "ROUTING", "status_changed", { mode: "stub" });
+  await saveTransition(store, ticket, "NEEDS_ASSIGNMENT", "routing_needs_assignment", { mode: "stub" });
+}
+
+export function createApp(store: TicketStore = createTicketStoreFromEnv()) {
+  const app = express();
+  const attemptsByIp = new Map<string, number[]>();
+
+  app.set("trust proxy", 1);
+  app.use(express.json({ limit: "32kb" }));
+  app.use((req, res, next) => {
+    res.header("Access-Control-Allow-Origin", "*");
+    res.header("Access-Control-Allow-Methods", "GET,POST,PATCH,OPTIONS");
+    res.header("Access-Control-Allow-Headers", "Content-Type");
+    if (req.method === "OPTIONS") return res.sendStatus(204);
+    next();
   });
-});
+  // Serves frontend/ directly so one Render web service hosts both the API and
+  // the static pages - same origin, no CORS to configure for the real deploy.
+  app.use(express.static("frontend"));
 
-// GET /tickets/{id}
-app.get("/tickets/:ticketId", (req, res) => {
-  const ticket = getOr404(req, res);
-  if (!ticket) return;
-  ok(res, ticket);
-});
+  app.post("/tickets", async (req: Request, res: Response) => {
+    const ip = req.ip || "unknown";
+    const nowMs = Date.now();
+    const recent = (attemptsByIp.get(ip) ?? []).filter((t) => nowMs - t < RATE_LIMIT_WINDOW_MS);
+    if (recent.length >= RATE_LIMIT_MAX) {
+      const retryAfter = Math.max(1, Math.ceil((RATE_LIMIT_WINDOW_MS - (nowMs - recent[0])) / 1000));
+      res.setHeader("Retry-After", String(retryAfter));
+      return fail(res, 429, "Too many requests. Please wait and try again.");
+    }
+    recent.push(nowMs);
+    attemptsByIp.set(ip, recent);
 
-// PATCH /tickets/{id}/team
-app.patch("/tickets/:ticketId/team", (req, res) => {
-  const ticket = getOr404(req, res);
-  if (!ticket) return;
-  if (ticket.status !== "NEEDS_ASSIGNMENT") return fail(res, 409, "Ticket is not in NEEDS_ASSIGNMENT.");
-  const { team } = req.body ?? {};
-  if (!TEAMS.includes(team)) return fail(res, 422, "Invalid team.");
+    const parsed = createTicketSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return fail(res, 422, "Please check the form fields.");
 
-  const now = new Date().toISOString();
-  ticket.team = team;
-  // ponytail: placeholder draft instead of calling the real RAG pipeline
-  ticket.draft = {
-    content: `Hi ${ticket.studentName}, thanks for reaching out. A member of the ${team} team will confirm the details shortly. (placeholder draft - no AI wired up yet)`,
-    sources: [],
-    draftedAt: now
-  };
-  ticket.status = "PENDING_REVIEW";
-  ticket.updatedAt = now;
-  ok(res, ticket);
-});
+    const hash = contentHash(parsed.data.studentEmail, parsed.data.subject, parsed.data.body);
+    const duplicateSince = new Date(nowMs - DUPLICATE_WINDOW_MS).toISOString();
+    if (await store.isDuplicate(parsed.data.studentEmail, hash, duplicateSince)) {
+      return fail(res, 409, "A matching ticket was submitted recently.");
+    }
 
-// PATCH /tickets/{id}/draft
-app.patch("/tickets/:ticketId/draft", (req, res) => {
-  const ticket = getOr404(req, res);
-  if (!ticket) return;
-  if (ticket.status !== "PENDING_REVIEW") return fail(res, 409, "Ticket is not in PENDING_REVIEW, draft cannot be edited.");
-  const { content } = req.body ?? {};
-  if (!isNonEmptyString(content, 4000)) return fail(res, 422, "Please check the form fields.");
+    const now = new Date(nowMs).toISOString();
+    const ticket: Ticket = {
+      ticketId: randomUUID(),
+      status: "RECEIVED",
+      ...parsed.data,
+      team: null,
+      screening: null,
+      draft: null,
+      reply: null,
+      reviewNote: null,
+      createdAt: now,
+      updatedAt: now,
+    };
 
-  ticket.draft = { content, sources: ticket.draft?.sources ?? [], draftedAt: ticket.draft?.draftedAt ?? new Date().toISOString() };
-  ticket.updatedAt = new Date().toISOString();
-  ok(res, ticket);
-});
+    await store.create(ticket, hash);
+    await store.logEvent(ticket.ticketId, "ticket_created", { ip });
+    ok(res, { ticketId: ticket.ticketId, status: ticket.status }, 202);
 
-// POST /tickets/{id}/approve
-app.post("/tickets/:ticketId/approve", (req, res) => {
-  const ticket = getOr404(req, res);
-  if (!ticket) return;
-  if (ticket.status !== "PENDING_REVIEW") return fail(res, 409, "Ticket is not in PENDING_REVIEW, cannot be approved.");
+    queueMicrotask(() => {
+      void runPreAgentStub(ticket.ticketId, store).catch((error) =>
+        console.error(`Background pipeline failed for ${ticket.ticketId}`, error),
+      );
+    });
+  });
 
-  const now = new Date().toISOString();
-  ticket.reply = { ...ticket.draft!, publishedAt: now, publishedBy: req.body?.reviewedBy ?? null };
-  ticket.status = "PUBLISHED";
-  ticket.updatedAt = now;
-  ok(res, ticket);
-});
+  app.get("/tickets", async (req: Request, res: Response) => {
+    const parsed = listTicketsQuerySchema.safeParse(req.query);
+    if (!parsed.success) return fail(res, 422, "Invalid query parameter.");
 
-// POST /tickets/{id}/reject
-app.post("/tickets/:ticketId/reject", (req, res) => {
-  const ticket = getOr404(req, res);
-  if (!ticket) return;
-  if (ticket.status !== "PENDING_REVIEW") return fail(res, 409, "Ticket is not in PENDING_REVIEW, cannot be rejected.");
-  const { reason } = req.body ?? {};
-  if (!isNonEmptyString(reason, 4000)) return fail(res, 422, "Please check the form fields.");
+    const result = await store.list(parsed.data);
+    const summaries = result.tickets.map((ticket) => ({
+      ticketId: ticket.ticketId,
+      subject: ticket.subject,
+      status: ticket.status,
+      team: ticket.team,
+      createdAt: ticket.createdAt,
+      updatedAt: ticket.updatedAt,
+    }));
+    ok(res, summaries, 200, { total: result.total, page: parsed.data.page, limit: parsed.data.limit });
+  });
 
-  ticket.status = "ESCALATED";
-  ticket.reviewNote = reason;
-  ticket.updatedAt = new Date().toISOString();
-  ok(res, ticket);
-});
+  app.get("/tickets/:ticketId/status", async (req, res) => {
+    const ticket = await loadTicket(store, req, res);
+    if (!ticket) return;
+    ok(res, {
+      ticketId: ticket.ticketId,
+      status: ticket.status,
+      reply: ticket.status === "PUBLISHED" ? ticket.reply : null,
+    });
+  });
 
-// POST /tickets/{id}/reply
-app.post("/tickets/:ticketId/reply", (req, res) => {
-  const ticket = getOr404(req, res);
-  if (!ticket) return;
-  if (ticket.status !== "ESCALATED") return fail(res, 409, "Ticket is not ESCALATED, manual reply not applicable.");
-  const { content } = req.body ?? {};
-  if (!isNonEmptyString(content, 4000)) return fail(res, 422, "Please check the form fields.");
+  app.get("/tickets/:ticketId", async (req, res) => {
+    const ticket = await loadTicket(store, req, res);
+    if (!ticket) return;
+    ok(res, ticket);
+  });
 
-  const now = new Date().toISOString();
-  ticket.reply = { content, sources: [], draftedAt: now, publishedAt: now, publishedBy: req.body?.repliedBy ?? null };
-  ticket.status = "PUBLISHED";
-  ticket.updatedAt = now;
-  ok(res, ticket);
-});
+  app.patch("/tickets/:ticketId/team", async (req, res) => {
+    let ticket = await loadTicket(store, req, res);
+    if (!ticket) return;
+    if (ticket.status !== "NEEDS_ASSIGNMENT") return fail(res, 409, "Ticket is not in NEEDS_ASSIGNMENT.");
 
-// Only listen when run directly (`tsx src/server.ts`), not when imported by the smoke test.
-if (process.argv[1] && import.meta.url === `file://${process.argv[1]}`) {
+    const parsed = assignTeamSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return fail(res, 422, "Invalid team.");
+
+    ticket = { ...ticket, team: parsed.data.team };
+    ticket = await saveTransition(store, ticket, "DRAFTING", "team_assigned", { team: parsed.data.team });
+
+    let result;
+    try {
+      result = await retrieve(`${ticket.subject}\n${ticket.body}`, ragDb);
+    } catch (err) {
+      console.error("retrieve() failed:", err);
+      return fail(res, 502, "Could not generate a draft right now. Try again.");
+    }
+
+    const now = new Date().toISOString();
+    if (result.sufficient) {
+      const [topChunk, ...rest] = result.chunks;
+      ticket = {
+        ...ticket,
+        // ponytail: naive draft (top chunk's text, roughly stitched in) - the real
+        // LLM drafting step (agent/Prompts.md) isn't wired up yet, see agent/README.md
+        draft: {
+          content: `Hi ${ticket.studentName}, ${topChunk.excerpt}`,
+          sources: [topChunk, ...rest].map((c) => ({ title: c.title, sectionId: c.sectionId, excerpt: c.excerpt, sourceUrl: c.sourceUrl })),
+          draftedAt: now,
+        },
+        updatedAt: now,
+      };
+      await store.update(ticket);
+      ticket = await saveTransition(store, ticket, "PENDING_REVIEW", "draft_ready", { mode: "rag" });
+    } else {
+      ticket = {
+        ...ticket,
+        reviewNote: "No sufficiently relevant FAQ information was found to draft a reply automatically.",
+        updatedAt: now,
+      };
+      await store.update(ticket);
+      ticket = await saveTransition(store, ticket, "ESCALATED", "draft_insufficient", { mode: "rag" });
+    }
+    ok(res, ticket);
+  });
+
+  app.patch("/tickets/:ticketId/draft", async (req, res) => {
+    let ticket = await loadTicket(store, req, res);
+    if (!ticket) return;
+    if (ticket.status !== "PENDING_REVIEW") return fail(res, 409, "Ticket is not in PENDING_REVIEW, draft cannot be edited.");
+
+    const parsed = editDraftSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return fail(res, 422, "Please check the form fields.");
+
+    ticket = {
+      ...ticket,
+      draft: {
+        content: parsed.data.content,
+        sources: ticket.draft?.sources ?? [],
+        draftedAt: ticket.draft?.draftedAt ?? new Date().toISOString(),
+      },
+      updatedAt: new Date().toISOString(),
+    };
+    await store.update(ticket);
+    await store.logEvent(ticket.ticketId, "draft_edited", { editedBy: parsed.data.editedBy ?? null });
+    ok(res, ticket);
+  });
+
+  app.post("/tickets/:ticketId/approve", async (req, res) => {
+    let ticket = await loadTicket(store, req, res);
+    if (!ticket) return;
+    if (ticket.status !== "PENDING_REVIEW" || !ticket.draft) {
+      return fail(res, 409, "Ticket is not in PENDING_REVIEW, cannot be approved.");
+    }
+
+    const parsed = approveSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return fail(res, 422, "Please check the form fields.");
+
+    const now = new Date().toISOString();
+    ticket = {
+      ...ticket,
+      reply: {
+        ...ticket.draft,
+        publishedAt: now,
+        publishedBy: parsed.data.reviewedBy ?? null,
+      },
+      updatedAt: now,
+    };
+    await store.update(ticket);
+    ticket = await saveTransition(store, ticket, "PUBLISHED", "draft_approved", { reviewedBy: parsed.data.reviewedBy ?? null });
+    ok(res, ticket);
+  });
+
+  app.post("/tickets/:ticketId/reject", async (req, res) => {
+    let ticket = await loadTicket(store, req, res);
+    if (!ticket) return;
+    if (ticket.status !== "PENDING_REVIEW") return fail(res, 409, "Ticket is not in PENDING_REVIEW, cannot be rejected.");
+
+    const parsed = rejectSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return fail(res, 422, "Please check the form fields.");
+
+    ticket = { ...ticket, reviewNote: parsed.data.reason, updatedAt: new Date().toISOString() };
+    await store.update(ticket);
+    ticket = await saveTransition(store, ticket, "ESCALATED", "draft_rejected", {
+      reviewedBy: parsed.data.reviewedBy ?? null,
+      reason: parsed.data.reason,
+    });
+    ok(res, ticket);
+  });
+
+  app.post("/tickets/:ticketId/reply", async (req, res) => {
+    let ticket = await loadTicket(store, req, res);
+    if (!ticket) return;
+    if (ticket.status !== "ESCALATED") return fail(res, 409, "Ticket is not ESCALATED, manual reply not applicable.");
+
+    const parsed = manualReplySchema.safeParse(req.body ?? {});
+    if (!parsed.success) return fail(res, 422, "Please check the form fields.");
+
+    const now = new Date().toISOString();
+    ticket = {
+      ...ticket,
+      reply: {
+        content: parsed.data.content,
+        sources: [],
+        draftedAt: now,
+        publishedAt: now,
+        publishedBy: parsed.data.repliedBy ?? null,
+      },
+      updatedAt: now,
+    };
+    await store.update(ticket);
+    ticket = await saveTransition(store, ticket, "PUBLISHED", "manual_reply_published", { repliedBy: parsed.data.repliedBy ?? null });
+    ok(res, ticket);
+  });
+
+  app.use((error: unknown, _req: Request, res: Response, _next: unknown) => {
+    if (error instanceof ZodError) return fail(res, 422, "Please check the form fields.");
+    console.error(error);
+    return fail(res, 500, "Internal server error.");
+  });
+
+  return app;
+}
+
+const app = createApp();
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const PORT = Number(process.env.PORT) || 3000;
-  app.listen(PORT, () => console.log(`Stub backend listening on http://localhost:${PORT}`));
+  app.listen(PORT, () => console.log(`Backend listening on http://localhost:${PORT}`));
 }
 
 export { app };

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { STATUSES, TEAMS } from "./domain.js";
+import { STATUSES, TEAMS } from "./domain.ts";
 
 const staffName = z.string().trim().min(1).max(120).optional();
 
