@@ -27,6 +27,12 @@ export function getOpenRouterClient(): OpenAI {
   return client;
 }
 
+// ponytail: models sometimes wrap JSON in ```json fences despite instructions not to.
+export function parseJsonResponse(content: string): unknown {
+  const fenced = content.match(/```(?:json)?\s*([\s\S]*?)\s*```/);
+  return JSON.parse(fenced ? fenced[1] : content);
+}
+
 export const models = {
   screening:
     process.env.OPENROUTER_SCREENING_MODEL ||

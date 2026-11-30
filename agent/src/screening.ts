@@ -1,4 +1,4 @@
-import { getOpenRouterClient, models } from "../../shared/models.js";
+import { getOpenRouterClient, models, parseJsonResponse } from "../../shared/models.js";
 
 export interface ScreeningResult {
   isSpam: boolean;
@@ -211,7 +211,7 @@ Use a boolean for each flag. Use a short explanation or null for "reason".
 
 function parseScreeningResult(content: string): ScreeningResult {
     
-    const result: unknown = JSON.parse(content);
+    const result: unknown = parseJsonResponse(content);
 
         if (
     

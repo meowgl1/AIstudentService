@@ -1,4 +1,4 @@
-import { getOpenRouterClient, models } from "../../shared/models.js";
+import { getOpenRouterClient, models, parseJsonResponse } from "../../shared/models.js";
 import type { RetrievedChunk } from "./retriever.js";
 
 interface DraftTicket {
@@ -173,7 +173,7 @@ function parseDraftResult(
 
 ): DraftResult {
   
-    const parsed: unknown = JSON.parse(content);
+    const parsed: unknown = parseJsonResponse(content);
 
         if (!isRecord(parsed) || !hasExactKeys(parsed, ["outcome", "draft", "reason"])) {
     

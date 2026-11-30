@@ -1,11 +1,7 @@
 // Production backend: ticket state machine (domain.ts), Postgres/in-memory
 // persistence (store.ts), request validation (validation.ts), wired to the
-// real RAG retriever (agent/src/retriever.ts) for drafting.
-//
-// ponytail: screening and routing are still stubbed (every new ticket skips
-// straight to NEEDS_ASSIGNMENT for a staff member to assign by hand) - see
-// agent/README.md for what's wired up vs. not. Team assignment calls the
-// real retriever for the draft instead of a placeholder.
+// full LLM pipeline (agent/src/screening.ts, routing.ts, retriever.ts,
+// drafting.ts) for screening, routing, and drafting.
 //
 // Usage: node --env-file=.env --import tsx src/server.ts
 // Needs DATABASE_URL and VOYAGE_API_KEY in the environment (already set on
@@ -16,8 +12,11 @@ import express from "express";
 import type { Request, Response } from "express";
 import pg from "pg";
 import { ZodError } from "zod";
-import { retrieve } from "../agent/src/retriever.ts";
-import { transitionTicket, type Ticket } from "./domain.ts";
+import { retrieve, type RetrievedChunk } from "../agent/src/retriever.ts";
+import { screenTicket } from "../agent/src/screening.ts";
+import { routeTicket } from "../agent/src/routing.ts";
+import { draftReply } from "../agent/src/drafting.ts";
+import { transitionTicket, type Ticket, type Source } from "./domain.ts";
 import { createTicketStoreFromEnv, type TicketStore } from "./store.ts";
 import {
   approveSchema,
@@ -77,14 +76,94 @@ async function saveTransition(
   return updated;
 }
 
-// Temporary bridge until Santiago's screening/routing pipeline is merged.
-// It preserves the agreed state order and hands the ticket to staff assignment.
-async function runPreAgentStub(ticketId: string, store: TicketStore) {
+// Runs the retriever + drafting LLM for a ticket that already has a team
+// assigned (either by routing or by staff) and lands it on PENDING_REVIEW
+// (draft ready) or ESCALATED (insufficient FAQ sources / needs human review).
+async function draftFromRetrieval(ticket: Ticket, store: TicketStore): Promise<Ticket> {
+  const result = await retrieve(`${ticket.subject}\n${ticket.body}`, ragDb);
+
+  if (!result.sufficient) {
+    ticket = {
+      ...ticket,
+      reviewNote: "No sufficiently relevant FAQ information was found to draft a reply automatically.",
+      updatedAt: new Date().toISOString(),
+    };
+    await store.update(ticket);
+    return saveTransition(store, ticket, "ESCALATED", "draft_insufficient", { mode: "rag" });
+  }
+
+  const draftResult = await draftReply(
+    { studentName: ticket.studentName, subject: ticket.subject, body: ticket.body },
+    result.chunks,
+  );
+
+  if (draftResult.outcome === "NEEDS_HUMAN_REVIEW" || !draftResult.draft) {
+    ticket = {
+      ...ticket,
+      reviewNote: draftResult.reason ?? "Drafting could not produce a confident reply.",
+      updatedAt: new Date().toISOString(),
+    };
+    await store.update(ticket);
+    return saveTransition(store, ticket, "ESCALATED", "draft_needs_human_review", { mode: "llm" });
+  }
+
+  const sources: Source[] = draftResult.draft.sources.map((source) => {
+    const chunk = result.chunks.find(
+      (c: RetrievedChunk) => c.title === source.title && c.sectionId === source.sectionId && c.excerpt === source.excerpt,
+    );
+    return { ...source, sourceUrl: chunk?.sourceUrl };
+  });
+
+  ticket = {
+    ...ticket,
+    draft: { content: draftResult.draft.content, sources, draftedAt: draftResult.draft.draftedAt },
+    updatedAt: new Date().toISOString(),
+  };
+  await store.update(ticket);
+  return saveTransition(store, ticket, "PENDING_REVIEW", "draft_ready", { mode: "llm" });
+}
+
+// Background pipeline: screening -> routing -> drafting. Runs after a ticket
+// is created; each step persists its result before transitioning so staff
+// always see the reasoning behind where a ticket landed.
+async function runAgentPipeline(ticketId: string, store: TicketStore) {
   let ticket = await store.get(ticketId);
   if (!ticket || ticket.status !== "RECEIVED") return;
-  ticket = await saveTransition(store, ticket, "SCREENING", "status_changed", { mode: "stub" });
-  ticket = await saveTransition(store, ticket, "ROUTING", "status_changed", { mode: "stub" });
-  await saveTransition(store, ticket, "NEEDS_ASSIGNMENT", "routing_needs_assignment", { mode: "stub" });
+
+  ticket = await saveTransition(store, ticket, "SCREENING", "status_changed");
+  const screening = await screenTicket(ticket.subject, ticket.body);
+  ticket = { ...ticket, screening, updatedAt: new Date().toISOString() };
+  await store.update(ticket);
+
+  if (screening.isSpam) {
+    await saveTransition(store, ticket, "DISCARDED", "screening_spam", { reason: screening.reason });
+    return;
+  }
+  // isPromptInjectionAttempt alone does not escalate: per the screening prompt,
+  // an injection attempt shouldn't change the other classification flags, and
+  // the documented pipeline (docs/api/openapi.yaml) only escalates on sensitive
+  // content or needsHumanReview. Staff still see the flag via ticket.screening.
+  if (screening.isSensitive || screening.needsHumanReview) {
+    ticket = { ...ticket, reviewNote: screening.reason, updatedAt: new Date().toISOString() };
+    await store.update(ticket);
+    await saveTransition(store, ticket, "ESCALATED", "screening_needs_human_review", { reason: screening.reason });
+    return;
+  }
+
+  ticket = await saveTransition(store, ticket, "ROUTING", "status_changed");
+  const routing = await routeTicket(ticket.subject, ticket.body);
+
+  if (!routing.team) {
+    ticket = { ...ticket, reviewNote: routing.reason, updatedAt: new Date().toISOString() };
+    await store.update(ticket);
+    await saveTransition(store, ticket, "NEEDS_ASSIGNMENT", "routing_needs_assignment", { reason: routing.reason });
+    return;
+  }
+
+  ticket = { ...ticket, team: routing.team, updatedAt: new Date().toISOString() };
+  await store.update(ticket);
+  ticket = await saveTransition(store, ticket, "DRAFTING", "team_assigned", { team: routing.team, mode: "llm" });
+  await draftFromRetrieval(ticket, store);
 }
 
 export function createApp(store: TicketStore = createTicketStoreFromEnv()) {
@@ -144,7 +223,7 @@ export function createApp(store: TicketStore = createTicketStoreFromEnv()) {
     ok(res, { ticketId: ticket.ticketId, status: ticket.status }, 202);
 
     queueMicrotask(() => {
-      void runPreAgentStub(ticket.ticketId, store).catch((error) =>
+      void runAgentPipeline(ticket.ticketId, store).catch((error) =>
         console.error(`Background pipeline failed for ${ticket.ticketId}`, error),
       );
     });
@@ -191,40 +270,13 @@ export function createApp(store: TicketStore = createTicketStoreFromEnv()) {
     if (!parsed.success) return fail(res, 422, "Invalid team.");
 
     ticket = { ...ticket, team: parsed.data.team };
-    ticket = await saveTransition(store, ticket, "DRAFTING", "team_assigned", { team: parsed.data.team });
+    ticket = await saveTransition(store, ticket, "DRAFTING", "team_assigned", { team: parsed.data.team, mode: "manual" });
 
-    let result;
     try {
-      result = await retrieve(`${ticket.subject}\n${ticket.body}`, ragDb);
+      ticket = await draftFromRetrieval(ticket, store);
     } catch (err) {
-      console.error("retrieve() failed:", err);
+      console.error("draftFromRetrieval() failed:", err);
       return fail(res, 502, "Could not generate a draft right now. Try again.");
-    }
-
-    const now = new Date().toISOString();
-    if (result.sufficient) {
-      const [topChunk, ...rest] = result.chunks;
-      ticket = {
-        ...ticket,
-        // ponytail: naive draft (top chunk's text, roughly stitched in) - the real
-        // LLM drafting step (agent/Prompts.md) isn't wired up yet, see agent/README.md
-        draft: {
-          content: `Hi ${ticket.studentName}, ${topChunk.excerpt}`,
-          sources: [topChunk, ...rest].map((c) => ({ title: c.title, sectionId: c.sectionId, excerpt: c.excerpt, sourceUrl: c.sourceUrl })),
-          draftedAt: now,
-        },
-        updatedAt: now,
-      };
-      await store.update(ticket);
-      ticket = await saveTransition(store, ticket, "PENDING_REVIEW", "draft_ready", { mode: "rag" });
-    } else {
-      ticket = {
-        ...ticket,
-        reviewNote: "No sufficiently relevant FAQ information was found to draft a reply automatically.",
-        updatedAt: now,
-      };
-      await store.update(ticket);
-      ticket = await saveTransition(store, ticket, "ESCALATED", "draft_insufficient", { mode: "rag" });
     }
     ok(res, ticket);
   });

@@ -1,4 +1,4 @@
-import { getOpenRouterClient, models } from "../../shared/models.js";
+import { getOpenRouterClient, models, parseJsonResponse } from "../../shared/models.js";
 
 export type SupportTeam =
   | "ACADEMIC"
@@ -138,7 +138,7 @@ or null when staff assignment is needed.
 
 function parseRoutingResult(content: string): RoutingResult {
 
-    const result: unknown = JSON.parse(content);
+    const result: unknown = parseJsonResponse(content);
 
     if (typeof result !== "object" || result === null) {
     

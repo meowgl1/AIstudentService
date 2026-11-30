@@ -93,11 +93,14 @@ async function fakeServer(method, path, body) {
   // List tickets
   if (method === "GET" && !ticketId) {
     const params = new URLSearchParams(path.split("?")[1] || "");
-    return tickets.filter(function (t) {
+    const filtered = tickets.filter(function (t) {
       if (params.get("status") && t.status !== params.get("status")) return false;
       if (params.get("team") && t.team !== params.get("team")) return false;
       return true;
     });
+    // Sample mode never paginates - there's never enough fake data to need it.
+    filtered.meta = { total: filtered.length, page: 1, limit: filtered.length || 1 };
+    return filtered;
   }
 
   const ticket = findTicket(tickets, ticketId);

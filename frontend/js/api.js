@@ -74,6 +74,10 @@ async function sendRequest(method, path, body) {
     throw new Error("Something went wrong (error " + response.status + ").");
   }
 
+  // Ticket list responses carry pagination info in "meta" (total/page/limit).
+  // Attach it to the returned array so callers can page through results;
+  // ignored by every other caller, which gets a plain object or null back.
+  if (result.meta && result.data) result.data.meta = result.meta;
   return result.data;
 }
 
@@ -89,11 +93,12 @@ function getTicketStatus(ticketId) {
 
 // ----- Staff functions -----
 
-function getTicketList(status, team) {
+function getTicketList(status, team, page) {
   let path = "/tickets";
   const params = [];
   if (status) params.push("status=" + status);
   if (team) params.push("team=" + team);
+  if (page) params.push("page=" + page);
   if (params.length > 0) path = path + "?" + params.join("&");
   return sendRequest("GET", path);
 }

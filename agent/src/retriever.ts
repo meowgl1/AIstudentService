@@ -10,11 +10,12 @@ export interface RetrievedChunk {
   title: string;
   sourceUrl: string;
   excerpt: string;
+  similarity: number;
 }
 
 export type RetrievalResult =
   | { sufficient: true; chunks: RetrievedChunk[] }
-  | { sufficient: false; handoffReason: "insufficient_faq" };
+  | { sufficient: false; handoffReason: "insufficient_faq"; bestSimilarity: number };
 
 const TOP_K = 4;
 const VOYAGE_MODEL = "voyage-3.5-lite";
@@ -61,7 +62,7 @@ export async function retrieve(ticketText: string, db: Pool): Promise<RetrievalR
   );
 
   if (rows.length === 0 || rows[0].similarity < COSINE_FLOOR) {
-    return { sufficient: false, handoffReason: "insufficient_faq" };
+    return { sufficient: false, handoffReason: "insufficient_faq", bestSimilarity: rows[0]?.similarity ?? 0 };
   }
 
   return {
@@ -72,6 +73,7 @@ export async function retrieve(ticketText: string, db: Pool): Promise<RetrievalR
       title: r.title,
       sourceUrl: r.source_url,
       excerpt: r.body,
+      similarity: r.similarity,
     })),
   };
 }

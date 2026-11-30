@@ -7,8 +7,10 @@
   "scripts": {
     "mock-api": "prism mock docs/api/openapi.yaml -p 4010",
     "lint-api": "redocly lint docs/api/openapi.yaml",
-    "server": "tsx src/server.ts",
-    "server:smoke": "tsx src/server.smoke.ts",
+    "server": "tsx --env-file=.env src/server.ts",
+    "server:smoke": "tsx --env-file=.env src/server.smoke.ts",
+    "rag:demo": "tsx --env-file=.env agent/src/retriever.demo.ts",
+    "test": "node --import tsx --test src/*.test.ts agent/src/*.test.ts shared/*.test.ts",
     "db:migrate": "node backend/scripts/migrate.mjs"
   },
   "devDependencies": {

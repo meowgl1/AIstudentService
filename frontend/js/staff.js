@@ -6,8 +6,12 @@ const detail = document.getElementById("detail");
 const statusFilter = document.getElementById("filterStatus");
 const teamFilter = document.getElementById("filterTeam");
 const staffNameInput = document.getElementById("staffName");
+const prevPageButton = document.getElementById("prevPage");
+const nextPageButton = document.getElementById("nextPage");
+const pageInfo = document.getElementById("pageInfo");
 
 let selectedTicketId = null;
+let currentPage = 1;
 
 // Adds an element with text to the page (textContent keeps user text safe).
 function addElement(parent, tag, text, className) {
@@ -54,8 +58,9 @@ async function doAction(action, messageBox) {
 async function showTicketList() {
   listError.textContent = "";
   try {
-    const tickets = await getTicketList(statusFilter.value, teamFilter.value);
+    const tickets = await getTicketList(statusFilter.value, teamFilter.value, currentPage);
     ticketList.innerHTML = "";
+    updatePager(tickets.meta);
 
     if (tickets.length === 0) {
       const row = addElement(ticketList, "tr", "");
@@ -79,6 +84,22 @@ async function showTicketList() {
   } catch (error) {
     listError.textContent = error.message;
   }
+}
+
+// Shows "X-Y of Z" and enables/disables the Previous/Next buttons.
+// meta is missing if the request failed before this point - treat that as a single page.
+function updatePager(meta) {
+  if (!meta || meta.total === 0) {
+    pageInfo.textContent = meta ? "0 of 0" : "";
+    prevPageButton.disabled = true;
+    nextPageButton.disabled = true;
+    return;
+  }
+  const start = (meta.page - 1) * meta.limit + 1;
+  const end = Math.min(meta.page * meta.limit, meta.total);
+  pageInfo.textContent = start + "-" + end + " of " + meta.total;
+  prevPageButton.disabled = meta.page <= 1;
+  nextPageButton.disabled = end >= meta.total;
 }
 
 // ----- One ticket -----
@@ -132,6 +153,17 @@ async function openTicket(ticketId) {
     addElement(detail, "h3", "Published reply", "h6");
     addElement(detail, "div", ticket.reply.content, "border rounded p-3 bg-white");
     addElement(detail, "p", "Published by " + ticket.reply.publishedBy, "small text-muted mt-2");
+  } else if (ticket.status === "DISCARDED") {
+    addElement(detail, "p", "This ticket was discarded as spam. No action needed.", "text-muted");
+  } else {
+    // RECEIVED/SCREENING/ROUTING/DRAFTING: the AI pipeline is still running in
+    // the background (a few seconds normally). If it's still here after a
+    // refresh or two, the pipeline likely failed - check the server logs.
+    addElement(detail, "div",
+      "The AI pipeline is still processing this ticket (screening/routing/drafting). " +
+      "Refresh in a few seconds. If this doesn't change after a while, check the server logs " +
+      "for a screening/routing/drafting error.",
+      "alert alert-info py-2 small");
   }
 
   addElement(detail, "div", "", "small mt-2").id = "actionMessage";
@@ -245,6 +277,19 @@ staffNameInput.addEventListener("change", function () {
   }
 });
 
-statusFilter.addEventListener("change", showTicketList);
-teamFilter.addEventListener("change", showTicketList);
+function resetToFirstPage() {
+  currentPage = 1;
+  showTicketList();
+}
+
+statusFilter.addEventListener("change", resetToFirstPage);
+teamFilter.addEventListener("change", resetToFirstPage);
+prevPageButton.addEventListener("click", function () {
+  currentPage -= 1;
+  showTicketList();
+});
+nextPageButton.addEventListener("click", function () {
+  currentPage += 1;
+  showTicketList();
+});
 showTicketList();
