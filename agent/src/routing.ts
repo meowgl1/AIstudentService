@@ -1,11 +1,15 @@
 import { getOpenRouterClient, models, parseJsonResponse } from "../../shared/models.js";
 
+// Real Torrens support teams from hub.json (ADR 0003, amended 2026-11-23).
 export type SupportTeam =
-  | "ACADEMIC"
-  | "IT"
-  | "ADMIN"
-  | "FINANCE"
-  | "STUDENT_SERVICES";
+  | "STUDENT_SERVICES"
+  | "STUDENT_FINANCE"
+  | "LIBRARY_LEARNING"
+  | "SUCCESS_COACH"
+  | "ACCESSIBILITY"
+  | "CAMPUS_LIFE"
+  | "WIL_PLACEMENT"
+  | "IT_SUPPORT";
 
 export interface RoutingResult {
   
@@ -25,24 +29,34 @@ ROUTING RULES
 
 Route the ticket according to the student's main issue. Use the full subject and message, not just isolated keywords.
 
-ACADEMIC
-- Use for questions about units, course requirements, assessments, academic progress, learning support, or academic advice.
-- Use when the student needs academic guidance about what to study or what requirements to meet.
-
-IT
-- Use for technical problems with accounts, passwords, login, MyLearn, Blackboard, devices, software, or network access.
+IT_SUPPORT
+- Use for technical problems with accounts, passwords, login, MyLearn, Office 365, student email, the Student Portal, devices, software, or network access.
 - Use when the main problem is that a system or technology is not working as expected.
 
-ADMIN
-- Use for administrative processes such as enrolment changes, student records, forms, letters, or updating personal details.
-- Distinguish administrative enrolment processing from academic advice about course or unit requirements.
-
-FINANCE
-- Use for questions about tuition fees, invoices, payments, refunds, or other financial charges.
+STUDENT_FINANCE
+- Use for questions about tuition fees, invoices, payments, refunds, payment extensions, or FEE-HELP.
 - If the ticket includes payment card details, it should have been screened and handled as sensitive before routing.
 
+LIBRARY_LEARNING
+- Use for finding library resources: databases, e-resources, subject guides, or requesting material.
+- Do not use for referencing, citations, or academic-integrity questions - that is Success Coach.
+
+SUCCESS_COACH
+- Use for academic skill-building: referencing/citations, exam preparation, tutoring/PASS, assessment writing help.
+- Use for study planning, course or subject selection guidance, non-progression intervention, career guidance, or resume/CV help.
+
+ACCESSIBILITY
+- Use for disability or accessibility support, or adjustments to studies or assessments.
+
+CAMPUS_LIFE
+- Use for campus facilities, orientation, student community or events, and general international-student life questions (accommodation, visas, OSHC).
+
+WIL_PLACEMENT
+- Use for work-integrated learning, industry placements, or practicums.
+
 STUDENT_SERVICES
-- Use for general student support enquiries that do not clearly belong to Academic, IT, Admin, or Finance.
+- Use as the catch-all for enrolment changes, course transfer, timetable changes, academic records, documents (transcripts, confirmation of enrolment), complaints and appeals, updating personal details, assessment extensions, and results/grades queries.
+- Also use for general student support enquiries that do not clearly belong to any other listed team.
 - Do not use this team simply because the ticket is unclear or difficult to classify.
 
 EXAMPLES
@@ -51,40 +65,16 @@ The following examples illustrate how to apply the approved routing rules and fo
 Example 1
 
 Ticket:
-Subject: Question about my assessment
-Message: I am not sure which requirements I need to meet for my upcoming assessment.
-
-Output:
-{
-  "team": "ACADEMIC",
-  "reason": "The ticket asks about assessment requirements."
-}
-
-Example 2
-
-Ticket:
 Subject: MyLearn login problem
 Message: I cannot log in to MyLearn because my account is not accepting my password.
 
 Output:
 {
-  "team": "IT",
+  "team": "IT_SUPPORT",
   "reason": "The ticket describes a technical account access problem."
 }
 
-Example 3
-
-Ticket:
-Subject: Student record correction
-Message: My student record has the wrong address. How can I update it?
-
-Output:
-{
-  "team": "ADMIN",
-  "reason": "The ticket concerns a student record update."
-}
-
-Example 4
+Example 2
 
 Ticket:
 Subject: Fee payment
@@ -92,11 +82,83 @@ Message: I have a question about a fee shown on my invoice.
 
 Output:
 {
-  "team": "FINANCE",
+  "team": "STUDENT_FINANCE",
   "reason": "The ticket concerns fees and an invoice."
 }
 
+Example 3
+
+Ticket:
+Subject: Need a database for my assignment
+Message: I'm looking for a database with peer-reviewed articles on my topic.
+
+Output:
+{
+  "team": "LIBRARY_LEARNING",
+  "reason": "The ticket asks for help finding a library resource."
+}
+
+Example 4
+
+Ticket:
+Subject: Help with referencing
+Message: I'm not sure how to format my in-text citations for my upcoming assessment.
+
+Output:
+{
+  "team": "SUCCESS_COACH",
+  "reason": "The ticket asks for academic skill-building help with referencing."
+}
+
 Example 5
+
+Ticket:
+Subject: Need an adjustment
+Message: I have a disability and need an adjustment to how my assessments are run.
+
+Output:
+{
+  "team": "ACCESSIBILITY",
+  "reason": "The ticket asks for a disability-related study adjustment."
+}
+
+Example 6
+
+Ticket:
+Subject: Orientation question
+Message: When and where is orientation for new students this trimester?
+
+Output:
+{
+  "team": "CAMPUS_LIFE",
+  "reason": "The ticket asks about an orientation/campus-life event."
+}
+
+Example 7
+
+Ticket:
+Subject: Placement hours
+Message: How do I log my work-integrated learning placement hours?
+
+Output:
+{
+  "team": "WIL_PLACEMENT",
+  "reason": "The ticket concerns a work-integrated learning placement."
+}
+
+Example 8
+
+Ticket:
+Subject: Student record correction
+Message: My student record has the wrong address. How can I update it?
+
+Output:
+{
+  "team": "STUDENT_SERVICES",
+  "reason": "The ticket concerns a student record/personal-details update."
+}
+
+Example 9
 
 Ticket:
 Subject: General student support
@@ -127,12 +189,13 @@ INSTRUCTIONS
 OUTPUT
 Return only valid JSON with exactly these keys:
 {
-  "team": "ACADEMIC",
+  "team": "IT_SUPPORT",
   "reason": "Brief explanation based on the approved routing rules."
 }
 
 "team" must be one of:
-ACADEMIC, IT, ADMIN, FINANCE, STUDENT_SERVICES,
+STUDENT_SERVICES, STUDENT_FINANCE, LIBRARY_LEARNING, SUCCESS_COACH, ACCESSIBILITY,
+CAMPUS_LIFE, WIL_PLACEMENT, IT_SUPPORT,
 or null when staff assignment is needed.
 `;
 
@@ -148,12 +211,15 @@ function parseRoutingResult(content: string): RoutingResult {
 
     const candidate = result as Record<string, unknown>;
     const allowedTeams: Array<SupportTeam | null> = [
-    
-        "ACADEMIC",
-        "IT",
-        "ADMIN",
-        "FINANCE",
+
         "STUDENT_SERVICES",
+        "STUDENT_FINANCE",
+        "LIBRARY_LEARNING",
+        "SUCCESS_COACH",
+        "ACCESSIBILITY",
+        "CAMPUS_LIFE",
+        "WIL_PLACEMENT",
+        "IT_SUPPORT",
         null,
     ];
 

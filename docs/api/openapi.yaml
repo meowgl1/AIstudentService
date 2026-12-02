@@ -419,13 +419,16 @@ components:
 
     SupportTeam:
       type: string
-      description: Placeholder categories — refine once real Torrens support teams are confirmed.
+      description: Real Torrens support teams derived from hub.json (ADR 0003, amended 2026-11-23).
       enum:
-        - ACADEMIC
-        - IT
-        - ADMIN
-        - FINANCE
         - STUDENT_SERVICES
+        - STUDENT_FINANCE
+        - LIBRARY_LEARNING
+        - SUCCESS_COACH
+        - ACCESSIBILITY
+        - CAMPUS_LIFE
+        - WIL_PLACEMENT
+        - IT_SUPPORT
 
     CreateTicketRequest:
       type: object
@@ -523,7 +526,7 @@ components:
         ticketId: a1b2c3d4-5e6f-7890-abcd-ef1234567890
         subject: Can't access my unit in Blackboard
         status: PENDING_REVIEW
-        team: ACADEMIC
+        team: IT_SUPPORT
         createdAt: '2026-10-16T09:00:00Z'
         updatedAt: '2026-10-16T09:12:00Z'
 
@@ -681,7 +684,7 @@ components:
         body: >-
           Hi, I enrolled in SWE302 last week but the unit isn't showing up
           on my Blackboard dashboard. Can you help?
-        team: ACADEMIC
+        team: IT_SUPPORT
         screening:
           isSpam: false
           isSensitive: false

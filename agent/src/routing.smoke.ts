@@ -10,10 +10,10 @@ async function main(): Promise<void> {
     );
 
   
-    if (itResult.team !== "IT" || !itResult.reason.trim()) {
-  
-      throw new Error("Expected the MyLearn login ticket to route to IT with a reason.");
-  
+    if (itResult.team !== "IT_SUPPORT" || !itResult.reason.trim()) {
+
+      throw new Error("Expected the MyLearn login ticket to route to IT_SUPPORT with a reason.");
+
     }
 
     console.log("IT routing case passed.");
@@ -25,10 +25,10 @@ async function main(): Promise<void> {
   
     );
 
-    if (financeResult.team !== "FINANCE" || !financeResult.reason.trim()) {
-        
-        throw new Error("Expected the invoice ticket to route to FINANCE with a reason.");
-  
+    if (financeResult.team !== "STUDENT_FINANCE" || !financeResult.reason.trim()) {
+
+        throw new Error("Expected the invoice ticket to route to STUDENT_FINANCE with a reason.");
+
     }
 
     console.log("Finance routing case passed.");

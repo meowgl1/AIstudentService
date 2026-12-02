@@ -3,14 +3,17 @@
 // docs/api/openapi.yaml.
 
 // Support teams (same as SupportTeam in the OpenAPI file)
-const TEAMS = ["ACADEMIC", "IT", "ADMIN", "FINANCE", "STUDENT_SERVICES"];
+const TEAMS = ["STUDENT_SERVICES", "STUDENT_FINANCE", "LIBRARY_LEARNING", "SUCCESS_COACH", "ACCESSIBILITY", "CAMPUS_LIFE", "WIL_PLACEMENT", "IT_SUPPORT"];
 
 const TEAM_NAMES = {
-  ACADEMIC: "Academic",
-  IT: "IT",
-  ADMIN: "Admin",
-  FINANCE: "Finance",
-  STUDENT_SERVICES: "Student Services"
+  STUDENT_SERVICES: "Student Services",
+  STUDENT_FINANCE: "Student Finance",
+  LIBRARY_LEARNING: "Library & Learning",
+  SUCCESS_COACH: "Success Coach",
+  ACCESSIBILITY: "Accessibility",
+  CAMPUS_LIFE: "Campus Life",
+  WIL_PLACEMENT: "WIL / Placement",
+  IT_SUPPORT: "IT Support"
 };
 
 // Status names shown to staff

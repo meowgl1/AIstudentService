@@ -11,7 +11,17 @@ export const STATUSES = [
 ] as const;
 export type TicketStatus = (typeof STATUSES)[number];
 
-export const TEAMS = ["ACADEMIC", "IT", "ADMIN", "FINANCE", "STUDENT_SERVICES"] as const;
+// Real Torrens support teams from hub.json (ADR 0003, amended 2026-11-23).
+export const TEAMS = [
+  "STUDENT_SERVICES",
+  "STUDENT_FINANCE",
+  "LIBRARY_LEARNING",
+  "SUCCESS_COACH",
+  "ACCESSIBILITY",
+  "CAMPUS_LIFE",
+  "WIL_PLACEMENT",
+  "IT_SUPPORT",
+] as const;
 export type SupportTeam = (typeof TEAMS)[number];
 
 export interface Source {

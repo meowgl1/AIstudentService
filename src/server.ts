@@ -139,11 +139,9 @@ async function runAgentPipeline(ticketId: string, store: TicketStore) {
     await saveTransition(store, ticket, "DISCARDED", "screening_spam", { reason: screening.reason });
     return;
   }
-  // isPromptInjectionAttempt alone does not escalate: per the screening prompt,
-  // an injection attempt shouldn't change the other classification flags, and
-  // the documented pipeline (docs/api/openapi.yaml) only escalates on sensitive
-  // content or needsHumanReview. Staff still see the flag via ticket.screening.
-  if (screening.isSensitive || screening.needsHumanReview) {
+  // An injection attempt always escalates, even with no other flag set: it must
+  // never reach the drafting LLM (ADR 0002 - ticket text is untrusted input).
+  if (screening.isSensitive || screening.needsHumanReview || screening.isPromptInjectionAttempt) {
     ticket = { ...ticket, reviewNote: screening.reason, updatedAt: new Date().toISOString() };
     await store.update(ticket);
     await saveTransition(store, ticket, "ESCALATED", "screening_needs_human_review", { reason: screening.reason });

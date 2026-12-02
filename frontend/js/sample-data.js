@@ -17,7 +17,7 @@ function getFirstTicket() {
     studentEmail: "jordan.lee@student.torrens.edu.au",
     subject: "Can't access my unit in Blackboard",
     body: "I enrolled in SWE302 last week but the unit isn't showing up on Blackboard.",
-    team: "ACADEMIC",
+    team: "IT_SUPPORT",
     screening: { isSpam: false, isSensitive: false, isPromptInjectionAttempt: false, needsHumanReview: false, reason: null },
     draft: {
       content: "Hi Jordan, new enrolments can take up to 24 hours to sync with Blackboard. If it has been longer, contact IT support with your student ID and unit code.",

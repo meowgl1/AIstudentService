@@ -82,7 +82,7 @@ test("listTicketsQuerySchema rejects limit above 100", () => {
 });
 
 test("assignTeamSchema accepts a known team and rejects an unknown one", () => {
-  assert.equal(assignTeamSchema.safeParse({ team: "IT" }).success, true);
+  assert.equal(assignTeamSchema.safeParse({ team: "IT_SUPPORT" }).success, true);
   assert.equal(assignTeamSchema.safeParse({ team: "MARKETING" }).success, false);
 });
 

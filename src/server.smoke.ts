@@ -89,7 +89,7 @@ async function main() {
   assert.equal(duplicate.status, 409, "resubmitting the same ticket should be blocked as a duplicate");
 
   const afterDrafting = await call("GET", `/tickets/${id}`);
-  assert.equal(afterDrafting.json.data.team, "IT", "routing should have assigned the IT team automatically");
+  assert.equal(afterDrafting.json.data.team, "IT_SUPPORT", "routing should have assigned the IT_SUPPORT team automatically");
   const draft = afterDrafting.json.data.draft as { content: string; sources: unknown[] };
   assert.equal(draft.sources.length > 0, true, "expected at least one FAQ source");
 
